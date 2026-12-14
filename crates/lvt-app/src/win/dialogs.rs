@@ -15,7 +15,8 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDNO, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL,
+    MessageBoxW, IDNO, IDOK, IDYES, MB_DEFBUTTON1, MB_ICONERROR, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
+    MB_YESNO, MB_YESNOCANCEL,
 };
 
 use super::util::wide;
@@ -95,6 +96,13 @@ pub fn ask_yes_no(hwnd: HWND, text: &str) -> bool {
     let (t, c) = (wide(text), wide(APP_NAME));
     let r = unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_YESNO | MB_ICONQUESTION) };
     r == IDYES
+}
+
+/// OK / キャンセルで確認する。Enter で OK (既定のボタン)、Esc でキャンセル。
+pub fn ask_ok_cancel(hwnd: HWND, text: &str) -> bool {
+    let (t, c) = (wide(text), wide(APP_NAME));
+    let r = unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1) };
+    r == IDOK
 }
 
 pub fn error(hwnd: HWND, text: &str) {

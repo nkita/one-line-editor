@@ -270,6 +270,7 @@ VimMode { state: Normal | Insert | Visual{linewise}, pending: Vec<Tok>, fallback
 | `input_mode` | `"vim"` (既定。キーがないときも Vim) / `"standard"` |
 | `txt_detail_view` | `true` (既定) / `false`。.txt で装飾表示を使うか |
 | `detail_panel_pos` | `"0.9500,0.0000"` のような、詳細パネルの位置 (本文の領域に対する割合)。ドラッグで動かすと保存する |
+| `detail_panel_width` / `detail_panel_height` | 詳細パネルの幅・高さ (DIP の整数)。縁をドラッグして大きさを変えると保存する |
 
 ### session.rs — セッションと最近使ったファイル
 

@@ -33,12 +33,12 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, GetClientRect, GetCursorPos, SetMenu, WindowFromPoint, KillTimer, LoadCursorW, SetCursor, SetTimer, SetWindowTextW, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_WAIT,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
 };
 
 use super::input;
 use super::menu::Menus;
-use super::panel::{DetailEdit, PanelRect, PanelScrollbar};
+use super::panel::{DetailEdit, PanelRect, PanelScrollbar, ResizeEdges};
 use super::prompt::{Prompt, PromptKind};
 use super::render::{Renderer, DEFAULT_FONT_SIZE};
 use super::scrollbar::SCROLLBAR_W;
@@ -83,6 +83,8 @@ pub enum Deferred {
     DetailMenu { line: usize, x: i32, y: i32 },
     /// Vim の :q / :q! / :wq。最後のタブなら終了する。
     Quit { idx: usize, save: bool, force: bool },
+    /// 詳細の編集中の Esc: メインに戻るか確認し、戻るなら反映して閉じる。
+    ConfirmCloseDetail,
 }
 
 /// IME で変換中の文字列。本文のキャレット位置に埋め込んで描画する。
@@ -138,6 +140,8 @@ enum Drag {
     Tab { idx: usize, start_x: f32, moved: bool },
     /// 詳細パネルの移動 (`ox`, `oy` はパネルの左上からのマウスの位置)。
     Panel { ox: f32, oy: f32 },
+    /// 詳細パネルの大きさの変更 (`start` は始めたときのパネル、`mx`, `my` はそのときのマウスの位置)。
+    PanelResize { edges: ResizeEdges, start: PanelRect, mx: f32, my: f32 },
     /// 詳細パネルのスクロールバーのつまみ (`grab` はつまみの上端からのマウスの位置)。
     PanelScroll { grab: f32 },
     /// 本体のスクロールバーのつまみ (`grab` はつまみの開始位置からのマウスの位置)。
@@ -194,6 +198,9 @@ pub struct App {
     pub detail_edit: Option<DetailEdit>,
     /// パネルの位置 (本文の領域に対する割合。0,0 = 左上、1,0 = 右上)。None なら右上でキャレット行を避ける。
     pub panel_pos: Option<(f32, f32)>,
+    /// 縁のドラッグで変えたパネルの幅・高さ (DIP)。None なら本文の領域に合わせた既定の大きさ。
+    pub panel_w: Option<f32>,
+    pub panel_h: Option<f32>,
     /// 表示中のパネルの縦スクロール量 (DIP) と、その対象の行 (行が変わったら先頭に戻す)。
     pub panel_scroll: f32,
     pub panel_scroll_line: Option<usize>,
@@ -241,6 +248,8 @@ impl App {
             let (x, y) = v.split_once(',')?;
             Some((x.trim().parse::<f32>().ok()?.clamp(0.0, 1.0), y.trim().parse::<f32>().ok()?.clamp(0.0, 1.0)))
         });
+        let panel_len = |key: &str| settings.get(key).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let (panel_w, panel_h) = (panel_len("detail_panel_width"), panel_len("detail_panel_height"));
         let editor_cfg = EditorConfig::default();
         let renderer = Renderer::new(hwnd, editor_cfg.tab_width)?;
         Ok(Self {
@@ -279,6 +288,8 @@ impl App {
             detail_panel: None,
             detail_edit: None,
             panel_pos,
+            panel_w,
+            panel_h,
             panel_scroll: 0.0,
             panel_scroll_line: None,
             panel_scrollbar: None,
@@ -835,7 +846,8 @@ impl App {
             A::Cancel => {
                 if self.prompt.take().is_none() {
                     if self.detail_edit.is_some() {
-                        self.finish_detail_edit(true);
+                        // 変更があれば、すぐには閉じずにメインに戻るか確認する
+                        return self.request_close_detail();
                     } else {
                         self.highlight_matches = false;
                     }
@@ -1570,6 +1582,12 @@ impl App {
             self.delete_detail(line);
             return None;
         }
+        // パネルの縁: ドラッグで大きさを変える
+        if let (Some(edges), Some(start)) = (self.panel_edge_at(x, y), self.detail_panel) {
+            self.drag = Some(Drag::PanelResize { edges, start, mx: x, my: y });
+            unsafe { SetCapture(self.hwnd) };
+            return None;
+        }
         if let Some(sb) = self.panel_scrollbar.filter(|sb| sb.hit(x, y)) {
             let grab = if y >= sb.thumb_top && y < sb.thumb_top + sb.thumb_h { y - sb.thumb_top } else { sb.thumb_h / 2.0 };
             self.drag = Some(Drag::PanelScroll { grab });
@@ -1600,9 +1618,12 @@ impl App {
                 self.start_detail_edit(line);
                 return None;
             }
-            // 編集中にパネルの外をクリック: 反映して閉じ、そのクリックを本体で処理する
+            // 編集中にパネルの外をクリック: 変更があればメインに戻るか確認する (クリックは本体で処理しない)。
+            // 変更がなければそのまま閉じ、そのクリックを本体で処理する
             if !p.contains(x, y) && self.detail_edit.is_some() {
-                self.finish_detail_edit(true);
+                if let Some(d) = self.request_close_detail() {
+                    return Some(d);
+                }
             }
         }
         let g = self.geometry();
@@ -1671,6 +1692,7 @@ impl App {
             Some(Drag::Scroll { vertical, grab }) => return self.drag_scrollbar(vertical, grab),
             Some(Drag::Tab { idx, start_x, moved }) => return self.drag_tab(idx, start_x, moved),
             Some(Drag::Panel { ox, oy }) => return self.move_panel_to(self.mouse.0 - ox, self.mouse.1 - oy),
+            Some(Drag::PanelResize { edges, start, mx, my }) => return self.resize_panel(edges, start, self.mouse.0 - mx, self.mouse.1 - my),
             Some(Drag::PanelScroll { grab }) => return self.scroll_panel_to_mouse(self.mouse.1, grab),
             _ => {}
         }
@@ -1698,7 +1720,8 @@ impl App {
                 let line = self.line_at_y(g, my);
                 self.select_lines(anchor_line, line);
             }
-            Some(Drag::Tab { .. } | Drag::Panel { .. } | Drag::PanelScroll { .. } | Drag::Scroll { .. }) | None => return,
+            Some(Drag::Tab { .. } | Drag::Panel { .. } | Drag::PanelResize { .. } | Drag::PanelScroll { .. } | Drag::Scroll { .. })
+            | None => return,
         }
         self.refresh();
     }
@@ -1738,6 +1761,7 @@ impl App {
                 self.invalidate();
             }
             Drag::Panel { .. } => self.save_panel_pos(),
+            Drag::PanelResize { .. } => self.save_panel_size(),
             _ => self.mouse_selection_done(),
         }
     }
@@ -1870,7 +1894,21 @@ impl App {
         let g = self.main_geometry();
         let (x, y) = self.mouse;
         let panel = self.detail_panel;
-        let id = if self.panel_button.is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b) {
+        let resizing = match self.drag {
+            Some(Drag::PanelResize { edges, .. }) => Some(edges),
+            _ => None,
+        };
+        let id = if let Some(e) = resizing.or_else(|| self.panel_edge_at(x, y)) {
+            if (e.left && e.top) || (e.right && e.bottom) {
+                IDC_SIZENWSE
+            } else if (e.right && e.top) || (e.left && e.bottom) {
+                IDC_SIZENESW
+            } else if e.left || e.right {
+                IDC_SIZEWE
+            } else {
+                IDC_SIZENS
+            }
+        } else if self.panel_button.is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b) {
             IDC_HAND
         } else if self.panel_scrollbar.is_some_and(|sb| sb.hit(x, y)) || self.main_scrollbar_at(x, y).is_some() {
             IDC_ARROW

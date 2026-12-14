@@ -383,10 +383,16 @@ fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
 
 fn run_deferred(hwnd: HWND, d: Deferred) {
     // 保存・終了などの前に、パネルで編集中の詳細を反映する
-    if !matches!(d, Deferred::OpenUrl(_)) {
+    if !matches!(d, Deferred::OpenUrl(_) | Deferred::ConfirmCloseDetail) {
         with_app(|a| a.finish_detail_edit(true));
     }
     match d {
+        Deferred::ConfirmCloseDetail => {
+            // Enter (OK) でメインに戻る、Esc (キャンセル) で詳細の編集を続ける
+            if dialogs::ask_ok_cancel(hwnd, "メインに戻りますか？\n\n詳細の変更は本文に反映されます。") {
+                with_app(|a| a.finish_detail_edit(true));
+            }
+        }
         Deferred::Open => {
             let files = dialogs::open_files(hwnd);
             if !files.is_empty() {

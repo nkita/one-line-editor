@@ -4,8 +4,10 @@
 //! - 編集: パネルを大きくし、本体と同じ `Document` + 入力モード (Vim) + 描画で編集する。
 //!   編集中は `App::tab()` / `App::geometry()` がパネル側を返すので、キー入力・IME・
 //!   検索・Undo などの既存の処理がそのまま編集中の文書に働く。
-//!   閉じるとき (Esc、パネルの外のクリック、`:wq`) に内容をエスケープして本体へ書き戻す。
+//!   閉じるとき (Esc・パネルの外のクリック (変更があれば確認してから)、`:wq` など) に内容をエスケープして本体へ書き戻す。
 //! - 位置: 見出しの帯をドラッグして動かせる。位置は本文の領域に対する割合で設定に保存する。
+//! - 大きさ: 枠の縁・角をドラッグして幅と高さを変えられる (表示中・編集中で共通)。大きさ (DIP) は設定に保存する。
+//!   変えていなければ既定の大きさ (表示中の高さは内容に合わせる)。
 
 use lvt_core::{Document, Selection};
 
@@ -32,9 +34,52 @@ pub struct PanelRect {
     pub header_bottom: f32,
 }
 
+/// 大きさを変えるときに動かす縁。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeEdges {
+    pub left: bool,
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+impl ResizeEdges {
+    fn any(&self) -> bool {
+        self.left || self.top || self.right || self.bottom
+    }
+}
+
+/// 縁をつかめる幅 (枠線の内側と外側それぞれ、DIP)。
+const EDGE_GRIP: f32 = 5.0;
+/// 角とみなす範囲 (DIP)。この範囲で縁をつかむと斜めに広げる。
+const CORNER_GRIP: f32 = 14.0;
+/// パネルの最小の大きさ (DIP)。
+const PANEL_MIN_W: f32 = 260.0;
+const PANEL_MIN_H: f32 = 120.0;
+
 impl PanelRect {
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// (`x`, `y`) が縁の上なら、動かす縁。角の近くでは隣り合う 2 辺を動かす。
+    pub fn edge_at(&self, x: f32, y: f32) -> Option<ResizeEdges> {
+        let g = EDGE_GRIP;
+        if x < self.left - g || x >= self.right + g || y < self.top - g || y >= self.bottom + g {
+            return None;
+        }
+        let (l, r) = (x < self.left + g, x >= self.right - g);
+        let (t, b) = (y < self.top + g, y >= self.bottom - g);
+        let c = CORNER_GRIP;
+        let (cl, cr) = (x < self.left + c, x >= self.right - c);
+        let (ct, cb) = (y < self.top + c, y >= self.bottom - c);
+        let e = ResizeEdges {
+            left: l || ((t || b) && cl),
+            right: r || ((t || b) && cr),
+            top: t || ((l || r) && ct),
+            bottom: b || ((l || r) && cb),
+        };
+        e.any().then_some(e)
     }
 
     pub fn in_header(&self, x: f32, y: f32) -> bool {
@@ -84,13 +129,27 @@ impl App {
         self.renderer.snap(self.renderer.ui_line_height + 14.0)
     }
 
-    /// 編集中のパネルの大きさ。
+    /// 編集中のパネルの大きさ。縁をドラッグして変えていればその大きさ (本文の領域に収める)。
     fn edit_panel_size(&self, g: &Geometry) -> (f32, f32) {
         let area_w = g.text_right - g.gutter_w - PANEL_MARGIN * 2.0;
         let area_h = g.text_bottom - g.text_top - PANEL_MARGIN * 2.0;
-        let w = ((g.text_right - g.gutter_w) * 0.55).clamp(320.0, 760.0).min(area_w).max(120.0);
-        let h = ((g.text_bottom - g.text_top) * 0.6).clamp(200.0, 560.0).min(area_h).max(80.0);
-        (w, h)
+        let w = self.panel_w.unwrap_or_else(|| ((g.text_right - g.gutter_w) * 0.55).clamp(320.0, 760.0));
+        let h = self.panel_h.unwrap_or_else(|| ((g.text_bottom - g.text_top) * 0.6).clamp(200.0, 560.0));
+        (w.min(area_w).max(120.0), h.min(area_h).max(80.0))
+    }
+
+    /// 表示中のパネルの幅、変えていればその高さ、変えていないときの高さの上限 (内容に合わせる)。
+    pub fn view_panel_size(&self, g: &Geometry) -> (f32, Option<f32>, f32) {
+        let text_w = g.text_right - g.gutter_w;
+        let area_h = g.text_bottom - g.text_top - PANEL_MARGIN * 2.0;
+        let w = self.panel_w.unwrap_or_else(|| (text_w * 0.4).clamp(260.0, 540.0));
+        let max_h = ((g.text_bottom - g.text_top) * 0.5).min(area_h);
+        (w.min(text_w - PANEL_MARGIN * 2.0), self.panel_h.map(|h| h.min(area_h)), max_h)
+    }
+
+    /// 画面座標がパネルの縁の上なら、動かす縁。
+    pub fn panel_edge_at(&self, x: f32, y: f32) -> Option<ResizeEdges> {
+        self.detail_panel?.edge_at(x, y)
     }
 
     /// パネルの位置。`avoid` (キャレット行の上下端) と重なる場合は、位置を動かしていなければ下へ寄せる。
@@ -133,14 +192,59 @@ impl App {
     pub fn move_panel_to(&mut self, left: f32, top: f32) {
         let g = self.main_geometry();
         let Some(p) = self.detail_panel else { return };
-        let (w, h) = (p.right - p.left, p.bottom - p.top);
+        self.set_panel_pos(&g, left, top, p.right - p.left, p.bottom - p.top);
+        self.invalidate();
+    }
+
+    /// 大きさ `w` × `h` のパネルの左上が (`left`, `top`) になるよう、位置 (割合) を決める。
+    fn set_panel_pos(&mut self, g: &Geometry, left: f32, top: f32, w: f32, h: f32) {
         let x0 = g.gutter_w + PANEL_MARGIN;
         let x1 = g.text_right - w - PANEL_MARGIN;
         let y0 = g.text_top + PANEL_MARGIN;
         let y1 = g.text_bottom - h - PANEL_MARGIN;
         let frac = |v: f32, a: f32, b: f32| if b > a { ((v - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
         self.panel_pos = Some((frac(left, x0, x1), frac(top, y0, y1)));
+    }
+
+    /// 縁のドラッグで大きさを変える。`start` はドラッグを始めたときのパネル、(`dx`, `dy`) はそこからのマウスの移動量。
+    /// 動かさない側の縁はその場に留める。
+    pub fn resize_panel(&mut self, edges: ResizeEdges, start: PanelRect, dx: f32, dy: f32) {
+        let g = self.main_geometry();
+        let (ax0, ax1) = (g.gutter_w + PANEL_MARGIN, g.text_right - PANEL_MARGIN);
+        let (ay0, ay1) = (g.text_top + PANEL_MARGIN, g.text_bottom - PANEL_MARGIN);
+        let (mut l, mut t, mut r, mut b) = (start.left, start.top, start.right, start.bottom);
+        if edges.left {
+            l = (l + dx).min(r - PANEL_MIN_W).max(ax0);
+        }
+        if edges.right {
+            r = (r + dx).max(l + PANEL_MIN_W).min(ax1);
+        }
+        if edges.top {
+            t = (t + dy).min(b - PANEL_MIN_H).max(ay0);
+        }
+        if edges.bottom {
+            b = (b + dy).max(t + PANEL_MIN_H).min(ay1);
+        }
+        let (w, h) = (r - l, b - t);
+        if edges.left || edges.right {
+            self.panel_w = Some(w);
+        }
+        if edges.top || edges.bottom {
+            self.panel_h = Some(h);
+        }
+        self.set_panel_pos(&g, l, t, w, h);
         self.invalidate();
+    }
+
+    /// 縁のドラッグで変えた大きさと、それに合わせた位置を設定に保存する。
+    pub fn save_panel_size(&mut self) {
+        if let Some(w) = self.panel_w {
+            self.settings.set("detail_panel_width", format!("{}", w.round() as i64));
+        }
+        if let Some(h) = self.panel_h {
+            self.settings.set("detail_panel_height", format!("{}", h.round() as i64));
+        }
+        self.save_panel_pos();
     }
 
     /// スクロールバーのつまみをマウスの位置 (`grab` はつまみの中の掴んだ位置) に合わせる。
@@ -229,6 +333,21 @@ impl App {
         self.refresh();
     }
 
+    /// 編集中の詳細に、編集前 (または最後の `:w`) からの変更があるか。
+    pub fn detail_edit_changed(&self) -> bool {
+        self.detail_edit.as_ref().is_some_and(|e| e.tab.doc.buffer().to_string() != e.original)
+    }
+
+    /// Esc やパネルの外のクリックで編集を終えるとき。変更があれば確認のダイアログ (`Deferred`) を返し、
+    /// なければそのまま閉じて None を返す。
+    pub fn request_close_detail(&mut self) -> Option<super::app::Deferred> {
+        if self.detail_edit_changed() {
+            return Some(super::app::Deferred::ConfirmCloseDetail);
+        }
+        self.finish_detail_edit(true);
+        None
+    }
+
     /// 詳細の編集を終える。`apply` なら本体へ書き戻す (変更がなければ何もしない)。
     pub fn finish_detail_edit(&mut self, apply: bool) {
         let Some(e) = self.detail_edit.take() else { return };
@@ -256,5 +375,31 @@ impl App {
             e.original = text;
         }
         self.status = Some("詳細を反映しました".into());
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_panel_edges_distinguish_corners_content_and_outside() {
+        let rect = PanelRect { left: 30.0, top: 40.0, right: 450.0, bottom: 270.0, header_bottom: 70.0 };
+        let cases = [
+            ((26.0, 130.0), ResizeEdges { left: true, ..ResizeEdges::default() }),
+            ((454.0, 130.0), ResizeEdges { right: true, ..ResizeEdges::default() }),
+            ((160.0, 36.0), ResizeEdges { top: true, ..ResizeEdges::default() }),
+            ((160.0, 274.0), ResizeEdges { bottom: true, ..ResizeEdges::default() }),
+            ((40.0, 39.0), ResizeEdges { left: true, top: true, ..ResizeEdges::default() }),
+            ((440.0, 39.0), ResizeEdges { right: true, top: true, ..ResizeEdges::default() }),
+            ((31.0, 259.0), ResizeEdges { left: true, bottom: true, ..ResizeEdges::default() }),
+            ((449.0, 259.0), ResizeEdges { right: true, bottom: true, ..ResizeEdges::default() }),
+        ];
+        for ((x, y), expected) in cases {
+            assert_eq!(rect.edge_at(x, y), Some(expected));
+        }
+        assert_eq!(rect.edge_at(160.0, 120.0), None);
+        assert_eq!(rect.edge_at(24.0, 130.0), None);
     }
 }

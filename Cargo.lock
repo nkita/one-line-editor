@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "lvt-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "lvt-core",
  "regex",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "lvt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chardetng",
  "encoding_rs",

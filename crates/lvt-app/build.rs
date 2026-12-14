@@ -1,6 +1,6 @@
 //! Windows 向けビルドで、アプリケーション マニフェスト (res/lvt.manifest)・アイコン (res/*.ico)・
 //! バージョン情報 (Cargo.toml の version から生成する version.rc) を exe に埋め込む。
-//! MSVC ではマニフェストだけを埋め込む (アイコンとバージョン情報は GNU ターゲットのみ)。
+//! MSVC は Windows SDK の rc.exe、GNU は windres で同じリソースをコンパイルする。
 
 use std::env;
 use std::path::PathBuf;
@@ -14,15 +14,26 @@ fn main() {
         return;
     }
     let res = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("res");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    std::fs::write(out_dir.join("version.rc"), version_rc()).expect("version.rc を書けません");
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        let manifest = res.join("lvt.manifest");
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
+        let out = out_dir.join("lvt.res");
+        let status = Command::new("rc.exe")
+            .current_dir(&res)
+            .args(["/nologo", "/c65001", "/I"])
+            .arg(&out_dir)
+            .arg("/fo")
+            .arg(&out)
+            .arg("lvt.rc")
+            .status()
+            .expect("rc.exe を起動できません。Visual Studio Developer PowerShell でビルドしてください");
+        assert!(status.success(), "rc.exe が失敗しました");
+        // lvt.rc が ID 1 のマニフェストを含むため、リンカーによる自動生成は不要。
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+        println!("cargo:rustc-link-arg-bins={}", out.display());
         return;
     }
     // GNU: windres でリソースをオブジェクトファイルにしてリンクする
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    std::fs::write(out_dir.join("version.rc"), version_rc()).expect("version.rc を書けません");
     let out = out_dir.join("lvt-res.o");
     let windres = if cfg!(windows) { "windres" } else { "x86_64-w64-mingw32-windres" };
     let status = Command::new(windres)

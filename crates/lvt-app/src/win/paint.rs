@@ -134,7 +134,7 @@ impl App {
             return;
         }
         let pad = 14.0;
-        let w = (text_w * 0.4).clamp(260.0, 540.0);
+        let (w, fixed_h, max_h) = self.view_panel_size(g);
         let header_h = self.panel_header_h();
         let empty = content.is_empty();
         // 本文と同じ装飾 (リンク・コード・強調) を行ごとに適用する
@@ -153,8 +153,11 @@ impl App {
             let _ = layout.GetMetrics(&mut m);
         }
         let r = &self.renderer;
-        let max_body = (text_h * 0.5 - header_h - pad * 2.0).max(r.line_height);
-        let body_h = m.height.min(max_body);
+        // 高さを変えていればその高さ、そうでなければ内容に合わせる (上限あり)
+        let body_h = match fixed_h {
+            Some(h) => (h - header_h - pad * 2.0).max(r.line_height),
+            None => m.height.min((max_h - header_h - pad * 2.0).max(r.line_height)),
+        };
         let h = header_h + pad + body_h + pad;
         let caret_y = g.text_top + (caret_line as f32 - scroll_line as f32) * r.line_height;
         let p = self.panel_rect(g, w, h, Some((caret_y, caret_y + r.line_height)));
